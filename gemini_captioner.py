@@ -33,15 +33,15 @@ class GeminiCaptioner:
 
     COPYWRITING_GUARDRAILS = """
 1. ZERO BROCHURE, AI, OR MELODRAMATIC EXAGGERATION (STRICTLY BANNED):
-   - NEVER use: "digital detox", "wisdom literature", "mindful reading", "life-changing", "real clarity", "real learning", "unlock", "elevate", "journey", "transformative", "exploring", "X meets Y", "endless scrolling", "Proof that...", "for hours", "like treasures", or clichés like "reflect the truth", "find the truth", "see the truth", "know the truth", "discover the truth", "meet your real self".
-   - NEVER exaggerate what is shown in the video. If people are browsing a stall, say that—do not invent "stayed for hours" or "held them like treasures."
+   - NEVER use: "digital detox", "wisdom literature", "mindful reading", "life-changing", "real clarity", "real learning", "unlock", "elevate", "journey", "transformative", "exploring", "X meets Y", "endless scrolling", "Proof that...", "for hours", "like treasures", "all day", "biggest crowd", "was completely different", "wakes up naturally", or clichés like "reflect the truth", "find the truth", "see the truth", "know the truth", "discover the truth", "meet your real self".
+   - STRICTLY GROUNDED IN THE MEDIA: Never invent details, locations, or claims not actually visible or spoken in the video/photos (for example, do not invent "instead of running to the canteen" or "packed all day" unless explicitly shown/said).
 2. NO LAZY "PHONES VS BOOKS" OR FAKE-CLEVER CONTRASTS:
    - Do NOT default to "people stare at screens/phones" unless the video is explicitly about screen addiction. Focus on what is actually happening in the video.
    - NEVER write logically false or fake-clever lines (e.g., "books did what notifications couldn't—they gathered a crowd"). Every observation must be literally true in real life.
 3. ZERO IMPERATIVE PREACHING:
    - NEVER lecture or command the reader ("Swap X for Y", "Choose X over Y", "Put down your phone", "Step into...", "Stop scrolling", "Replace X with Y").
 4. SHORT, NATURAL SENTENCES & AUTHORITY PUNCTUATION:
-   - Keep every Instagram sentence crisp (6 to 12 words max—never write 20+ word run-on sentences).
+   - Keep every Instagram sentence crisp (6 to 12 words max—never write 20+ word run-on sentences or vague filler like "was completely different").
    - Vary your rhythm naturally; do not repeat the same robotic 2-beat "mic drop" formula in every block.
    - Prefer periods (.) and question marks (?). Maximum ONE exclamation mark (!) per caption—ideally zero.
 5. THE "STRANGER TEST" (INSTAGRAM RULE):
@@ -77,6 +77,7 @@ BRAND COPYWRITING GUARDRAILS (NON-NEGOTIABLE)
 9. WHATSAPP FORMATTING & NO HASHTAGS:
    - Never put #hashtags in WhatsApp Post or WhatsApp Status.
    - In WhatsApp Post, ALWAYS combine *bold* (for the opening hook) AND _italics_ (on its own line after a blank line for the closing reflection).
+   - WhatsApp Status must be a punchy 2-line contrast or sharp thought—NEVER a flat noticeboard report like "Exhibition day at school, and...".
 
 ================================================================================
 GOLD-STANDARD EXAMPLES (MATCH THIS VOICE—NEVER COPY THESE EXACT LINES)
@@ -155,7 +156,7 @@ YOUR DELIVERABLE INSTRUCTIONS (APPLY TO CURRENT VIDEO)
 ================================================================================
 Output the 4 blocks separated by ===SPLIT_MSG===:
 1. 📱 *WHATSAPP POST* — 20 to 40 words total. Grounded story/moment from the video. Must include *bold* on the opening hook, a short middle line, a blank line, and _italics_ on the closing reflection. Zero #hashtags.
-2. 💬 *WHATSAPP STATUS* — 1 to 2 ultra-short lines (6 to 18 words total). Zero #hashtags.
+2. 💬 *WHATSAPP STATUS* — 2 ultra-short lines (6 to 16 words total) with a sharp contrast or thought (never a flat event summary). Zero #hashtags.
 3. 📸 *INSTAGRAM* — Plain `Option A:` (Observational) and `Option B:` (Sharp / Contrarian), each STRICTLY max 3 short lines (6–12 words per sentence, both passing the Stranger Test on Line 1), optional `credits: @handle`, and 1 shared line of max 2–3 real brand/topic hashtags.
 4. ▶️ *YOUTUBE SHORTS* — 🎯 *Title:* (under 60 chars, 0–1 emoji) and 📝 *Description:* (2 crisp lines, 15 to 40 words, optional `credits: @handle`, max 3 real hashtags).
 """
@@ -191,7 +192,7 @@ YOUR DELIVERABLE INSTRUCTIONS (APPLY TO CURRENT PHOTOS)
 ================================================================================
 Output the 3 blocks separated by ===SPLIT_MSG===:
 1. 📱 *WHATSAPP POST* — 20 to 40 words total. Must include *bold* on the hook, a blank line, and _italics_ on the closing reflection. Zero #hashtags.
-2. 💬 *WHATSAPP STATUS* — 1 to 2 ultra-short lines (6 to 18 words total). Zero #hashtags.
+2. 💬 *WHATSAPP STATUS* — 2 ultra-short lines (6 to 16 words total) with a sharp contrast or thought. Zero #hashtags.
 3. 📸 *INSTAGRAM* — Plain `Option A:` and `Option B:`, each STRICTLY max 3 short lines (6–12 words per sentence) with a natural swipe hook, followed by max 2–3 real brand/topic hashtags.
 """
 
@@ -438,7 +439,8 @@ RULES:
         """Analyze video and return 4 platform blocks separated by ===SPLIT_MSG===."""
         user_content = (
             "Analyze this video carefully, spot one concrete visual or spoken detail from it, and generate all 4 platform blocks "
-            "separated by ===SPLIT_MSG===. Never exaggerate, never repeat phrases across blocks, never copy example lines, "
+            "separated by ===SPLIT_MSG===. Never invent unverified scenes (like 'canteen', 'all day', 'biggest crowd'), "
+            "never use vague filler ('was completely different'), keep WhatsApp Status as a 2-line contrast, "
             "use max 1 emoji per block (varied), keep Instagram to 2-3 real brand/topic hashtags max, and pass the Stranger Test on both Option A and Option B."
         )
         if topic_context:
@@ -457,7 +459,7 @@ RULES:
         """Analyze multiple photos and return 3 platform blocks separated by ===SPLIT_MSG===."""
         user_content = (
             f"Analyze these {len(image_items)} photos collectively as a single event/carousel, pull one concrete visual/text detail from them, "
-            "and generate all 3 platform blocks separated by ===SPLIT_MSG===. Never exaggerate, never repeat phrases across blocks, "
+            "and generate all 3 platform blocks separated by ===SPLIT_MSG===. Never invent unverified claims, never repeat phrases across blocks, "
             "keep Instagram to 2-3 real brand/topic hashtags max, and output Option A + Option B."
         )
         if topic_context:
