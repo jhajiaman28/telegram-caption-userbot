@@ -1,6 +1,7 @@
 import asyncio
 from collections import deque
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+import html
 import logging
 import os
 import re
@@ -8,7 +9,9 @@ import shutil
 import sys
 import threading
 import time
+from typing import List, Optional, Tuple
 from telethon import TelegramClient, events, functions, types
+from telethon.errors import FloodWaitError, MessageIdInvalidError, MessageNotModifiedError
 from telethon.sessions import StringSession
 from config import UserbotConfig
 from gemini_captioner import GeminiCaptioner
@@ -22,7 +25,7 @@ logger = logging.getLogger("userbot")
 
 
 # ------------------------------------------------------------------------------
-# Built-in Lightweight HTTP Healthcheck for Free Cloud Web Services (Render / Koyeb)
+# Built-in Threaded HTTP Healthcheck for Cloud Web Services (Render / Koyeb)
 # ------------------------------------------------------------------------------
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -43,12 +46,26 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
 def start_health_server():
     port = int(os.getenv("PORT", "8080"))
     try:
-        server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+        server = ThreadingHTTPServer(("0.0.0.0", port), HealthCheckHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         logger.info(f"Healthcheck HTTP server listening on port {port}.")
     except Exception as e:
         logger.warning(f"Could not bind HTTP healthcheck on port {port}: {e}")
+
+
+def cleanup_stale_downloads(download_dir: str):
+    if not os.path.exists(download_dir):
+        return
+    for entry in os.listdir(download_dir):
+        full_path = os.path.join(download_dir, entry)
+        try:
+            if os.path.isdir(full_path):
+                shutil.rmtree(full_path)
+            else:
+                os.remove(full_path)
+        except Exception:
+            pass
 
 
 # ------------------------------------------------------------------------------
@@ -66,6 +83,7 @@ def init_userbot():
         sys.exit(1)
 
     os.makedirs(config.download_dir, exist_ok=True)
+    cleanup_stale_downloads(config.download_dir)
     start_health_server()
 
     if config.session_string:
@@ -79,13 +97,99 @@ def init_userbot():
     captioner = GeminiCaptioner(config.gemini_api_key)
 
     active_processing_topics = set()
-    processed_recipe_groups = deque(maxlen=100)
+    processed_recipe_groups = deque(maxlen=150)
+
+    # --------------------------------------------------------------------------
+    # Shared Helpers
+    # --------------------------------------------------------------------------
+    def extract_topic_id(msg) -> Optional[int]:
+        if not msg or not getattr(msg, "reply_to", None):
+            return None
+        return getattr(msg.reply_to, "reply_to_top_id", None) or getattr(msg.reply_to, "reply_to_msg_id", None)
+
+    def _has_mime_prefix(msg, prefix: str) -> bool:
+        if not msg or not getattr(msg, "media", None):
+            return False
+        doc = getattr(msg.media, "document", None)
+        if doc and getattr(doc, "mime_type", None):
+            return doc.mime_type.startswith(prefix)
+        return False
+
+    def is_message_image(msg) -> bool:
+        return bool(msg and (msg.photo or _has_mime_prefix(msg, "image/")))
+
+    def is_message_video(msg) -> bool:
+        return bool(msg and (msg.video or _has_mime_prefix(msg, "video/")))
+
+    def is_message_audio(msg) -> bool:
+        return bool(msg and (msg.audio or msg.voice or _has_mime_prefix(msg, "audio/")))
+
+    def get_msg_mime(msg, fallback: str = "application/octet-stream") -> str:
+        if msg and getattr(msg, "file", None) and getattr(msg.file, "mime_type", None):
+            return msg.file.mime_type
+        if is_message_image(msg):
+            return "image/jpeg"
+        if is_message_video(msg):
+            return "video/mp4"
+        if is_message_audio(msg):
+            return "audio/ogg"
+        return fallback
+
+    def is_within_size_limit(msg) -> bool:
+        if not msg or not getattr(msg, "file", None) or not getattr(msg.file, "size", None):
+            return True
+        size_mb = msg.file.size / (1024 * 1024)
+        return size_mb <= config.max_media_mb
 
     def is_final_title(title: str) -> bool:
         if not title:
             return False
         t = title.lower()
-        return "[final]" in t or "(final)" in t or t.endswith(" final") or " final " in t
+        kw = config.trigger_keyword
+        return kw in t or "[final]" in t or "(final)" in t
+
+    async def safe_send(chat, text: str, reply_to: Optional[int] = None, parse_mode: Optional[str] = None):
+        chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)] if len(text) > 4096 else [text]
+        sent_msg = None
+        for idx, chunk in enumerate(chunks):
+            for attempt in range(3):
+                try:
+                    sent_msg = await client.send_message(
+                        chat,
+                        chunk,
+                        parse_mode=parse_mode,
+                        reply_to=reply_to if idx == 0 else None
+                    )
+                    break
+                except FloodWaitError as fw:
+                    logger.warning(f"FloodWait ({fw.seconds}s) during send_message. Sleeping...")
+                    await asyncio.sleep(fw.seconds + 1)
+        return sent_msg
+
+    async def safe_edit(msg, text: str, parse_mode: Optional[str] = "html"):
+        if not msg:
+            return
+        try:
+            await msg.edit(text, parse_mode=parse_mode)
+        except FloodWaitError as fw:
+            logger.warning(f"FloodWait ({fw.seconds}s) during edit. Sleeping...")
+            await asyncio.sleep(fw.seconds + 1)
+            try:
+                await msg.edit(text, parse_mode=parse_mode)
+            except Exception:
+                pass
+        except (MessageNotModifiedError, MessageIdInvalidError):
+            pass
+        except Exception:
+            pass
+
+    async def safe_delete(msg):
+        if not msg:
+            return
+        try:
+            await msg.delete()
+        except Exception:
+            pass
 
     async def get_topic_title(chat, topic_id: int) -> str:
         if not topic_id:
@@ -109,37 +213,58 @@ def init_userbot():
 
         return ""
 
-    def is_message_image(msg) -> bool:
-        if not msg:
-            return False
-        if msg.photo:
+    async def collect_album_messages(chat, target_msg, allow_video: bool = False, allow_audio: bool = False) -> list:
+        grouped_id = getattr(target_msg, "grouped_id", None)
+        if not grouped_id:
+            return [target_msg]
+
+        album = []
+        async for m in client.iter_messages(
+            chat,
+            min_id=max(0, target_msg.id - 15),
+            max_id=target_msg.id + 15,
+            limit=30
+        ):
+            if getattr(m, "grouped_id", None) == grouped_id:
+                if is_message_image(m) or (allow_video and is_message_video(m)) or (allow_audio and is_message_audio(m)):
+                    album.append(m)
+        if album:
+            album.sort(key=lambda m: m.id)
+            return album
+        return [target_msg]
+
+    async def is_chat_allowed_for_captions(event) -> bool:
+        if not config.allowed_caption_chats:
             return True
-        if msg.media and hasattr(msg.media, "document"):
-            doc = msg.media.document
-            if hasattr(doc, "mime_type") and (doc.mime_type or "").startswith("image/"):
+        targets = set(config.allowed_caption_chats)
+        if event.chat_id is not None and str(event.chat_id).lower() in targets:
+            return True
+        try:
+            chat = await event.get_chat()
+            username = getattr(chat, "username", None)
+            if username and username.lower() in targets:
                 return True
+        except Exception:
+            pass
         return False
 
-    def is_message_video(msg) -> bool:
-        if not msg:
+    async def is_user_allowed_for_commands(event) -> bool:
+        if not await is_chat_allowed_for_captions(event):
             return False
-        if msg.video:
+        if not config.allowed_users:
             return True
-        if msg.media and hasattr(msg.media, "document"):
-            doc = msg.media.document
-            if hasattr(doc, "mime_type") and (doc.mime_type or "").startswith("video/"):
-                return True
-        return False
-
-    def is_message_audio(msg) -> bool:
-        if not msg:
-            return False
-        if msg.audio or msg.voice:
+        if event.out:
             return True
-        if msg.media and hasattr(msg.media, "document"):
-            doc = msg.media.document
-            if hasattr(doc, "mime_type") and (doc.mime_type or "").startswith("audio/"):
+        targets = set(config.allowed_users)
+        if event.sender_id is not None and str(event.sender_id).lower() in targets:
+            return True
+        try:
+            sender = await event.get_sender()
+            username = getattr(sender, "username", None)
+            if username and username.lower() in targets:
                 return True
+        except Exception:
+            pass
         return False
 
     async def is_recipe_target_chat(event) -> bool:
@@ -147,31 +272,37 @@ def init_userbot():
             return False
 
         targets = set(config.recipe_target_chats)
-        candidates = set()
 
-        if event.chat_id is not None:
-            candidates.add(str(event.chat_id).lower())
-        if event.sender_id is not None:
-            candidates.add(str(event.sender_id).lower())
+        # Match chat ID immediately without extra API calls
+        if event.chat_id is not None and str(event.chat_id).lower() in targets:
+            return True
+
+        # Only match sender_id / sender username in 1-on-1 private DMs (prevents group spam)
+        if event.is_private and event.sender_id is not None and str(event.sender_id).lower() in targets:
+            return True
 
         try:
             chat = await event.get_chat()
             username = getattr(chat, "username", None)
-            if username:
-                candidates.add(username.lower())
+            if username and username.lower() in targets:
+                return True
         except Exception:
             pass
 
-        try:
-            sender = await event.get_sender()
-            sender_username = getattr(sender, "username", None)
-            if sender_username:
-                candidates.add(sender_username.lower())
-        except Exception:
-            pass
+        if event.is_private:
+            try:
+                sender = await event.get_sender()
+                sender_username = getattr(sender, "username", None)
+                if sender_username and sender_username.lower() in targets:
+                    return True
+            except Exception:
+                pass
 
-        return bool(targets & candidates)
+        return False
 
+    # --------------------------------------------------------------------------
+    # Core Processors
+    # --------------------------------------------------------------------------
     async def process_recipe_media(event):
         msg = event.message
         chat = await event.get_chat()
@@ -183,125 +314,84 @@ def init_userbot():
             processed_recipe_groups.append(grouped_id)
             await asyncio.sleep(1.5)
 
+        if not is_within_size_limit(msg):
+            logger.info(f"Skipping auto-recipe for message {msg.id}: exceeds MAX_MEDIA_MB ({config.max_media_mb} MB).")
+            return
+
         temp_folder = os.path.join(config.download_dir, f"recipe_{int(time.time())}_{msg.id}")
         os.makedirs(temp_folder, exist_ok=True)
-        downloaded_paths = []
-        status_msg = None
+        media_items: List[Tuple[str, str]] = []
 
         try:
-            status_msg = await client.send_message(
-                chat,
-                "👀 <b>Received! Checking for recipe &amp; ingredients...</b>",
-                parse_mode="html",
-                reply_to=msg.id
-            )
+            media_messages = await collect_album_messages(chat, msg, allow_video=True, allow_audio=True)
+            caption_text = "\n".join(m.text for m in media_messages if m.text).strip()
 
-            media_messages = [msg]
-            if grouped_id:
-                album_msgs = []
-                async for m in client.iter_messages(chat, limit=20):
-                    if getattr(m, "grouped_id", None) == grouped_id and (
-                        is_message_image(m) or is_message_video(m) or is_message_audio(m)
-                    ):
-                        album_msgs.append(m)
-                if album_msgs:
-                    album_msgs.reverse()
-                    media_messages = album_msgs
+            async with client.action(chat, "typing"):
+                for m in media_messages:
+                    if not is_within_size_limit(m):
+                        continue
+                    path = await client.download_media(m, file=temp_folder)
+                    if path and os.path.exists(path):
+                        media_items.append((path, get_msg_mime(m)))
 
-            caption_parts = [m.text for m in media_messages if m.text]
-            caption_text = "\n".join(caption_parts).strip()
+                if not media_items:
+                    return
 
-            for m in media_messages:
-                path = await client.download_media(m, file=temp_folder)
-                if path and os.path.exists(path):
-                    downloaded_paths.append(path)
-
-            if not downloaded_paths:
-                if status_msg:
-                    await status_msg.delete()
-                return
-
-            if status_msg:
-                await status_msg.edit(
-                    "🧠 <b>Analyzing recipe &amp; extracting ingredients...</b>",
-                    parse_mode="html"
+                ingredients = await asyncio.to_thread(
+                    captioner.generate_recipe_ingredients,
+                    media_items=media_items,
+                    caption_text=caption_text,
+                    force=False
                 )
 
-            ingredients = captioner.generate_recipe_ingredients(
-                media_paths=downloaded_paths,
-                caption_text=caption_text,
-                force=False
-            )
             if ingredients:
-                await client.send_message(
-                    chat,
-                    ingredients,
-                    reply_to=msg.id
-                )
-                if status_msg:
-                    await status_msg.delete()
+                await safe_send(chat, ingredients, reply_to=msg.id)
                 logger.info(f"Replied with recipe ingredients for message {msg.id} in chat {event.chat_id}.")
             else:
-                if status_msg:
-                    await status_msg.delete()
                 logger.info(f"No recipe detected in message {msg.id} from target chat. Staying silent.")
 
         except Exception as e:
             logger.error(f"Silent recipe handler error for message {msg.id}: {e}", exc_info=True)
-            if status_msg:
-                try:
-                    await status_msg.delete()
-                except Exception:
-                    pass
         finally:
             if os.path.exists(temp_folder):
-                try:
-                    shutil.rmtree(temp_folder)
-                except Exception:
-                    pass
+                shutil.rmtree(temp_folder, ignore_errors=True)
 
     async def process_manual_ingredients(event, reply_msg, extra_note: str = ""):
         chat = await event.get_chat()
         temp_folder = os.path.join(config.download_dir, f"manual_ing_{int(time.time())}_{reply_msg.id}")
-        downloaded_paths = []
+        media_items: List[Tuple[str, str]] = []
         status_msg = None
 
-        try:
-            await event.delete()
-        except Exception:
-            pass
+        await safe_delete(event.message)
 
         try:
-            status_msg = await client.send_message(
+            status_msg = await safe_send(
                 chat,
                 "⏳ <b>Checking recipe &amp; extracting ingredients...</b>",
-                parse_mode="html",
-                reply_to=reply_msg.id
+                reply_to=reply_msg.id,
+                parse_mode="html"
             )
 
             media_messages = []
-            grouped_id = getattr(reply_msg, "grouped_id", None)
-
-            if grouped_id:
-                async for m in client.iter_messages(chat, limit=30):
-                    if getattr(m, "grouped_id", None) == grouped_id and (
-                        is_message_image(m) or is_message_video(m) or is_message_audio(m)
-                    ):
-                        media_messages.append(m)
-                media_messages.reverse()
-
-            if not media_messages and (
-                is_message_video(reply_msg) or is_message_image(reply_msg) or is_message_audio(reply_msg)
-            ):
+            if getattr(reply_msg, "grouped_id", None):
+                media_messages = await collect_album_messages(chat, reply_msg, allow_video=True, allow_audio=True)
+            elif is_message_video(reply_msg) or is_message_image(reply_msg) or is_message_audio(reply_msg):
                 media_messages = [reply_msg]
 
             if media_messages:
+                oversized = [m for m in media_messages if not is_within_size_limit(m)]
+                if len(oversized) == len(media_messages):
+                    await safe_edit(status_msg, f"⚠️ <b>Media exceeds {config.max_media_mb} MB limit.</b>")
+                    return
+
                 os.makedirs(temp_folder, exist_ok=True)
-                await status_msg.edit("📥 <b>Downloading media for recipe...</b>", parse_mode="html")
+                await safe_edit(status_msg, "📥 <b>Downloading media for recipe...</b>")
                 for m in media_messages:
+                    if not is_within_size_limit(m):
+                        continue
                     path = await client.download_media(m, file=temp_folder)
                     if path and os.path.exists(path):
-                        downloaded_paths.append(path)
+                        media_items.append((path, get_msg_mime(m)))
 
             caption_parts = [m.text for m in media_messages if m.text] if media_messages else []
             if not media_messages and reply_msg.text:
@@ -310,58 +400,52 @@ def init_userbot():
                 caption_parts.append(extra_note)
             caption_text = "\n".join(caption_parts).strip()
 
-            if not downloaded_paths and not caption_text:
-                logger.warning("Manual .ing triggered on an empty message.")
-                await status_msg.edit("⚠️ <b>No media or text found in the replied message.</b>", parse_mode="html")
+            if not media_items and not caption_text:
+                await safe_edit(status_msg, "⚠️ <b>No media or text found in the replied message.</b>")
                 return
 
-            await status_msg.edit("🧠 <b>Extracting ingredients with Gemini AI...</b>", parse_mode="html")
-            ingredients = captioner.generate_recipe_ingredients(
-                media_paths=downloaded_paths or None,
+            await safe_edit(status_msg, "🧠 <b>Extracting ingredients with Gemini AI...</b>")
+            ingredients = await asyncio.to_thread(
+                captioner.generate_recipe_ingredients,
+                media_items=media_items or None,
                 caption_text=caption_text,
                 force=True
             )
             if ingredients:
-                await client.send_message(
-                    chat,
-                    ingredients,
-                    reply_to=reply_msg.id
-                )
-                await status_msg.delete()
+                await safe_send(chat, ingredients, reply_to=reply_msg.id)
+                await safe_delete(status_msg)
                 logger.info(f"Manual .ing replied to message {reply_msg.id} in chat {event.chat_id}.")
             else:
-                await status_msg.edit("⚠️ <b>No recipe or ingredients found in this message.</b>", parse_mode="html")
-                logger.info(f"Manual .ing found no recipe/ingredients in message {reply_msg.id}.")
+                await safe_edit(status_msg, "⚠️ <b>No recipe or ingredients found in this message.</b>")
 
         except Exception as e:
             logger.error(f"Manual .ing error for message {reply_msg.id}: {e}", exc_info=True)
-            if status_msg:
-                try:
-                    await status_msg.edit(f"❌ <b>Ingredient Extraction Failed:</b>\n<code>{e}</code>", parse_mode="html")
-                except Exception:
-                    pass
+            await safe_edit(
+                status_msg,
+                f"❌ <b>Ingredient Extraction Failed:</b>\n<code>{html.escape(str(e))}</code>"
+            )
         finally:
             if os.path.exists(temp_folder):
-                try:
-                    shutil.rmtree(temp_folder)
-                except Exception:
-                    pass
+                shutil.rmtree(temp_folder, ignore_errors=True)
 
     async def process_topic_video(chat, topic_id: int, topic_title: str, target_video_msg=None):
-        if topic_id in active_processing_topics:
-            logger.info(f"Topic {topic_id} is already being processed. Skipping duplicate trigger.")
+        lock_key = (getattr(chat, "id", 0), topic_id)
+        if lock_key in active_processing_topics:
+            logger.info(f"Topic {lock_key} is already being processed. Skipping duplicate trigger.")
             return
 
-        active_processing_topics.add(topic_id)
-        logger.info(f"Processing video for topic ID {topic_id} ('{topic_title}')...")
+        active_processing_topics.add(lock_key)
+        logger.info(f"Processing video for topic {lock_key} ('{topic_title}')...")
 
         status_msg = None
+        temp_folder = os.path.join(config.download_dir, f"video_{getattr(chat, 'id', 0)}_{topic_id}_{int(time.time())}")
+
         try:
-            status_msg = await client.send_message(
+            status_msg = await safe_send(
                 chat,
                 "⏳ <b>[Final] Detected:</b> Locating video in this topic to generate captions...",
-                parse_mode="html",
-                reply_to=topic_id
+                reply_to=topic_id,
+                parse_mode="html"
             )
 
             if not target_video_msg:
@@ -371,152 +455,135 @@ def init_userbot():
                         break
 
             if not target_video_msg:
-                logger.warning(f"No video found in topic thread {topic_id}.")
-                if status_msg:
-                    await status_msg.edit(
-                        "⚠️ <b>Notice:</b> [Final] was detected, but no video file was found in this topic thread.",
-                        parse_mode="html"
-                    )
-                return
-
-            file_size_mb = 0
-            if target_video_msg.file and target_video_msg.file.size:
-                file_size_mb = target_video_msg.file.size / (1024 * 1024)
-
-            logger.info(f"Video found (Message ID {target_video_msg.id}, Size: {file_size_mb:.2f} MB). Downloading...")
-            if status_msg:
-                await status_msg.edit(
-                    f"📥 <b>Downloading Video ({file_size_mb:.1f} MB)...</b>\n<i>High-speed MTProto cloud stream.</i>",
-                    parse_mode="html"
+                await safe_edit(
+                    status_msg,
+                    "⚠️ <b>Notice:</b> [Final] was detected, but no video file was found in this topic thread."
                 )
-
-            video_path = await client.download_media(target_video_msg, file=config.download_dir)
-            if not video_path or not os.path.exists(video_path):
-                if status_msg:
-                    await status_msg.edit("❌ <b>Download Error:</b> Failed to download video file.", parse_mode="html")
                 return
 
-            try:
-                if status_msg:
-                    await status_msg.edit(
-                        "🧠 <b>Analyzing Video with Gemini AI...</b>\n<i>Drafting 4 separate platform messages...</i>",
-                        parse_mode="html"
-                    )
+            if not is_within_size_limit(target_video_msg):
+                await safe_edit(
+                    status_msg,
+                    f"⚠️ <b>Video too large:</b> Exceeds the {config.max_media_mb} MB limit."
+                )
+                return
 
-                raw_captions = captioner.generate_captions(video_path, topic_context=topic_title)
-                caption_blocks = [b.strip() for b in raw_captions.split("===SPLIT_MSG===") if b.strip()]
+            file_size_mb = (target_video_msg.file.size / (1024 * 1024)) if (target_video_msg.file and target_video_msg.file.size) else 0
+            await safe_edit(
+                status_msg,
+                f"📥 <b>Downloading Video ({file_size_mb:.1f} MB)...</b>\n<i>High-speed MTProto cloud stream.</i>"
+            )
 
-                for block in caption_blocks:
-                    await client.send_message(
-                        chat,
-                        block,
-                        reply_to=target_video_msg.id
-                    )
-                    await asyncio.sleep(0.5)
+            os.makedirs(temp_folder, exist_ok=True)
+            video_path = await client.download_media(target_video_msg, file=temp_folder)
+            if not video_path or not os.path.exists(video_path):
+                await safe_edit(status_msg, "❌ <b>Download Error:</b> Failed to download video file.")
+                return
 
-                if status_msg:
-                    await status_msg.delete()
-                logger.info(f"Successfully posted {len(caption_blocks)} separate caption messages for topic {topic_id}!")
+            await safe_edit(
+                status_msg,
+                "🧠 <b>Analyzing Video with Gemini AI...</b>\n<i>Drafting 4 separate platform messages...</i>"
+            )
 
-            except Exception as gen_err:
-                logger.error(f"Error generating captions: {gen_err}", exc_info=True)
-                if status_msg:
-                    await status_msg.edit(f"❌ <b>Caption Generation Failed:</b>\n<code>{gen_err}</code>", parse_mode="html")
+            raw_captions = await asyncio.to_thread(
+                captioner.generate_captions,
+                (video_path, get_msg_mime(target_video_msg, "video/mp4")),
+                topic_context=topic_title
+            )
+            caption_blocks = [b.strip() for b in raw_captions.split("===SPLIT_MSG===") if b.strip()]
 
-            finally:
-                if os.path.exists(video_path):
-                    try:
-                        os.remove(video_path)
-                        logger.info(f"Cleaned up temp video file: {video_path}")
-                    except Exception:
-                        pass
+            for block in caption_blocks:
+                await safe_send(chat, block, reply_to=target_video_msg.id)
+                await asyncio.sleep(0.5)
 
-        except Exception as e:
-            logger.error(f"Unexpected error in process_topic_video: {e}", exc_info=True)
+            await safe_delete(status_msg)
+            logger.info(f"Successfully posted {len(caption_blocks)} caption messages for topic {lock_key}!")
+
+        except Exception as gen_err:
+            logger.error(f"Error generating captions: {gen_err}", exc_info=True)
+            await safe_edit(
+                status_msg,
+                f"❌ <b>Caption Generation Failed:</b>\n<code>{html.escape(str(gen_err))}</code>"
+            )
         finally:
-            active_processing_topics.discard(topic_id)
+            if os.path.exists(temp_folder):
+                shutil.rmtree(temp_folder, ignore_errors=True)
+            active_processing_topics.discard(lock_key)
 
     async def process_topic_photos(chat, topic_id: int, topic_title: str, photo_messages: list):
         if not photo_messages:
             return
 
         status_msg = None
-        temp_folder = os.path.join(config.download_dir, f"album_{topic_id}_{int(time.time())}")
+        temp_folder = os.path.join(config.download_dir, f"album_{getattr(chat, 'id', 0)}_{topic_id}_{int(time.time())}")
         os.makedirs(temp_folder, exist_ok=True)
-        downloaded_paths = []
+        image_items: List[Tuple[str, str]] = []
 
         try:
-            status_msg = await client.send_message(
+            status_msg = await safe_send(
                 chat,
-                f"⏳ <b>Found {len(photo_messages)} Photos!</b> Downloading & analyzing with Gemini AI...",
-                parse_mode="html",
-                reply_to=topic_id
+                f"⏳ <b>Found {len(photo_messages)} Photos!</b> Downloading &amp; analyzing with Gemini AI...",
+                reply_to=topic_id,
+                parse_mode="html"
             )
 
             for p_msg in photo_messages:
+                if not is_within_size_limit(p_msg):
+                    continue
                 p_path = await client.download_media(p_msg, file=temp_folder)
                 if p_path and os.path.exists(p_path):
-                    downloaded_paths.append(p_path)
+                    image_items.append((p_path, get_msg_mime(p_msg, "image/jpeg")))
 
-            if not downloaded_paths:
-                if status_msg:
-                    await status_msg.edit("❌ <b>Download Error:</b> Failed to download photos.", parse_mode="html")
+            if not image_items:
+                await safe_edit(status_msg, "❌ <b>Download Error:</b> Failed to download photos.")
                 return
 
-            if status_msg:
-                await status_msg.edit(
-                    f"🧠 <b>Analyzing {len(downloaded_paths)} Photos with Gemini AI...</b>\n<i>Drafting unified album captions...</i>",
-                    parse_mode="html"
-                )
+            await safe_edit(
+                status_msg,
+                f"🧠 <b>Analyzing {len(image_items)} Photos with Gemini AI...</b>\n<i>Drafting unified album captions...</i>"
+            )
 
-            raw_captions = captioner.generate_multi_photo_captions(downloaded_paths, topic_context=topic_title)
+            raw_captions = await asyncio.to_thread(
+                captioner.generate_multi_photo_captions,
+                image_items,
+                topic_context=topic_title
+            )
             caption_blocks = [b.strip() for b in raw_captions.split("===SPLIT_MSG===") if b.strip()]
 
             reply_target_id = photo_messages[0].id
             for block in caption_blocks:
-                await client.send_message(
-                    chat,
-                    block,
-                    reply_to=reply_target_id
-                )
+                await safe_send(chat, block, reply_to=reply_target_id)
                 await asyncio.sleep(0.5)
 
-            if status_msg:
-                await status_msg.delete()
+            await safe_delete(status_msg)
             logger.info(f"Successfully posted {len(caption_blocks)} photo album caption messages!")
 
         except Exception as e:
             logger.error(f"Error generating photo album captions: {e}", exc_info=True)
-            if status_msg:
-                await status_msg.edit(f"❌ <b>Photo Caption Generation Failed:</b>\n<code>{e}</code>", parse_mode="html")
-
+            await safe_edit(
+                status_msg,
+                f"❌ <b>Photo Caption Generation Failed:</b>\n<code>{html.escape(str(e))}</code>"
+            )
         finally:
             if os.path.exists(temp_folder):
-                try:
-                    shutil.rmtree(temp_folder)
-                    logger.info(f"Cleaned up temp photo album folder: {temp_folder}")
-                except Exception:
-                    pass
+                shutil.rmtree(temp_folder, ignore_errors=True)
 
     async def process_custom_caption(event, custom_instructions: str):
         chat = await event.get_chat()
-        topic_id = None
-        if event.message.reply_to:
-            topic_id = getattr(event.message.reply_to, "reply_to_top_id", None) or getattr(event.message.reply_to, "reply_to_msg_id", None)
-
+        topic_id = extract_topic_id(event.message)
         reply_target_id = event.message.id
         topic_title = await get_topic_title(chat, topic_id) if topic_id else ""
 
         temp_folder = os.path.join(config.download_dir, f"custom_{int(time.time())}_{event.message.id}")
-        downloaded_paths = []
+        media_items: List[Tuple[str, str]] = []
         status_msg = None
 
         try:
-            status_msg = await client.send_message(
+            status_msg = await safe_send(
                 chat,
                 "✍️ <b>Drafting custom caption...</b>",
-                parse_mode="html",
-                reply_to=reply_target_id
+                reply_to=reply_target_id,
+                parse_mode="html"
             )
 
             reply_msg = await event.get_reply_message()
@@ -528,75 +595,61 @@ def init_userbot():
                 if reply_msg.text:
                     context_parts.append(f"Replied Message Text: {reply_msg.text}")
 
-                # Check if replied message is a video
                 if is_message_video(reply_msg):
+                    if not is_within_size_limit(reply_msg):
+                        await safe_edit(status_msg, f"⚠️ <b>Video exceeds {config.max_media_mb} MB limit.</b>")
+                        return
                     os.makedirs(temp_folder, exist_ok=True)
-                    await status_msg.edit("📥 <b>Downloading video for custom caption...</b>", parse_mode="html")
+                    await safe_edit(status_msg, "📥 <b>Downloading video for custom caption...</b>")
                     v_path = await client.download_media(reply_msg, file=temp_folder)
                     if v_path and os.path.exists(v_path):
-                        downloaded_paths.append(v_path)
+                        media_items.append((v_path, get_msg_mime(reply_msg, "video/mp4")))
 
-                # Check if replied message is a photo or part of an album
                 elif is_message_image(reply_msg):
                     os.makedirs(temp_folder, exist_ok=True)
-                    await status_msg.edit("📥 <b>Downloading photo(s) for custom caption...</b>", parse_mode="html")
-                    photo_msgs = []
-                    if getattr(reply_msg, "grouped_id", None):
-                        target_gid = reply_msg.grouped_id
-                        search_kwargs = {"reply_to": topic_id} if topic_id else {}
-                        async for m in client.iter_messages(chat, limit=30, **search_kwargs):
-                            if getattr(m, "grouped_id", None) == target_gid and is_message_image(m):
-                                photo_msgs.append(m)
-                        photo_msgs.reverse()
-                    if not photo_msgs:
-                        photo_msgs = [reply_msg]
-
+                    await safe_edit(status_msg, "📥 <b>Downloading photo(s) for custom caption...</b>")
+                    photo_msgs = await collect_album_messages(chat, reply_msg)
                     for pm in photo_msgs:
                         p_path = await client.download_media(pm, file=temp_folder)
                         if p_path and os.path.exists(p_path):
-                            downloaded_paths.append(p_path)
+                            media_items.append((p_path, get_msg_mime(pm, "image/jpeg")))
 
-            await status_msg.edit("🧠 <b>Generating custom caption with Gemini AI...</b>", parse_mode="html")
+            await safe_edit(status_msg, "🧠 <b>Generating custom caption with Gemini AI...</b>")
             combined_context = "\n".join(context_parts)
-            raw_output = captioner.generate_custom_caption(
+            raw_output = await asyncio.to_thread(
+                captioner.generate_custom_caption,
                 custom_instructions=custom_instructions,
-                media_paths=downloaded_paths or None,
+                media_items=media_items or None,
                 topic_context=combined_context
             )
 
-            blocks = [b.strip() for b in raw_output.split("===SPLIT_MSG===") if b.strip()]
-            if not blocks:
-                blocks = [raw_output.strip()]
-
+            blocks = [b.strip() for b in raw_output.split("===SPLIT_MSG===") if b.strip()] or [raw_output.strip()]
             for block in blocks:
-                await client.send_message(
-                    chat,
-                    block,
-                    reply_to=reply_target_id
-                )
+                await safe_send(chat, block, reply_to=reply_target_id)
                 await asyncio.sleep(0.5)
 
-            if status_msg:
-                await status_msg.delete()
+            await safe_delete(status_msg)
             logger.info(f"Successfully generated {len(blocks)} custom caption block(s)!")
 
         except Exception as e:
             logger.error(f"Error generating custom caption: {e}", exc_info=True)
-            if status_msg:
-                await status_msg.edit(f"❌ <b>Custom Caption Failed:</b>\n<code>{e}</code>", parse_mode="html")
+            await safe_edit(
+                status_msg,
+                f"❌ <b>Custom Caption Failed:</b>\n<code>{html.escape(str(e))}</code>"
+            )
         finally:
             if os.path.exists(temp_folder):
-                try:
-                    shutil.rmtree(temp_folder)
-                except Exception:
-                    pass
+                shutil.rmtree(temp_folder, ignore_errors=True)
 
     # --------------------------------------------------------------------------
     # Event 1: NewMessage Listener (Auto Recipe + Video Upload + Topic Rename)
     # --------------------------------------------------------------------------
     @client.on(events.NewMessage)
     async def message_handler(event):
-        if (
+        raw_text = (event.raw_text or "").strip()
+
+        # Skip auto-recipe if the message is an explicit bot command
+        if not raw_text.startswith((".", "/")) and (
             is_message_video(event.message)
             or is_message_image(event.message)
             or is_message_audio(event.message)
@@ -606,11 +659,12 @@ def init_userbot():
                 return
 
         if is_message_video(event.message) and event.message.reply_to:
-            topic_id = getattr(event.message.reply_to, "reply_to_top_id", None) or getattr(event.message.reply_to, "reply_to_msg_id", None)
+            if not await is_chat_allowed_for_captions(event):
+                return
+            topic_id = extract_topic_id(event.message)
             if topic_id:
                 chat = await event.get_chat()
                 topic_title = await get_topic_title(chat, topic_id)
-                logger.info(f"New video uploaded in topic {topic_id} ('{topic_title}')")
                 if is_final_title(topic_title):
                     logger.info(f"Video uploaded to [Final] topic {topic_id}! Triggering captions immediately...")
                     asyncio.create_task(process_topic_video(chat, topic_id, topic_title, target_video_msg=event.message))
@@ -619,14 +673,10 @@ def init_userbot():
         action = getattr(event.message, "action", None)
         if isinstance(action, types.MessageActionTopicEdit):
             new_title = action.title or ""
-            logger.info(f"Topic rename detected via NewMessage: '{new_title}'")
             if is_final_title(new_title):
-                topic_id = None
-                if event.message.reply_to:
-                    topic_id = getattr(event.message.reply_to, "reply_to_top_id", None) or getattr(event.message.reply_to, "reply_to_msg_id", None)
-                if not topic_id:
-                    topic_id = event.message.id
-
+                if not await is_chat_allowed_for_captions(event):
+                    return
+                topic_id = extract_topic_id(event.message) or event.message.id
                 chat = await event.get_chat()
                 logger.info(f"Triggering auto-captions on rename for topic {topic_id} in {chat.id} ('{new_title}')")
                 asyncio.create_task(process_topic_video(chat, topic_id, new_title))
@@ -636,37 +686,36 @@ def init_userbot():
     # --------------------------------------------------------------------------
     @client.on(events.NewMessage(pattern=r"(?i)^[./]final(?:\s|$)"))
     async def manual_trigger(event):
+        if not await is_user_allowed_for_commands(event):
+            return
         chat = await event.get_chat()
-        topic_id = None
-        if event.message.reply_to:
-            topic_id = getattr(event.message.reply_to, "reply_to_top_id", None) or getattr(event.message.reply_to, "reply_to_msg_id", None)
+        reply_msg = await event.get_reply_message()
+        topic_id = extract_topic_id(event.message) or getattr(event.message, "reply_to_msg_id", None) or event.message.id
 
-        if not topic_id:
-            topic_id = getattr(event.message, "reply_to_msg_id", None) or event.message.id
+        if reply_msg and is_message_video(reply_msg):
+            logger.info(f"Manual .final trigger replying directly to video {reply_msg.id}")
+            asyncio.create_task(process_topic_video(chat, reply_msg.id, "Manual Trigger", target_video_msg=reply_msg))
+            return
 
         logger.info(f"Manual .final trigger received in topic {topic_id}")
         asyncio.create_task(process_topic_video(chat, topic_id, "Manual Trigger"))
 
     # --------------------------------------------------------------------------
-    # Event 3: Manual Command (.photos / .photo / .album / .images) for Multiple Photos
+    # Event 3: Manual Command (.photos / .photo / .album / .images)
     # --------------------------------------------------------------------------
     @client.on(events.NewMessage(pattern=r"(?i)^[./](photos?|album|images?)(?:\s|$)"))
     async def manual_photos_trigger(event):
+        if not await is_user_allowed_for_commands(event):
+            return
         chat = await event.get_chat()
-        topic_id = None
-        if event.message.reply_to:
-            topic_id = getattr(event.message.reply_to, "reply_to_top_id", None) or getattr(event.message.reply_to, "reply_to_msg_id", None)
-
-        if not topic_id:
-            topic_id = getattr(event.message, "reply_to_msg_id", None) or event.message.id
+        topic_id = extract_topic_id(event.message) or getattr(event.message, "reply_to_msg_id", None) or event.message.id
 
         logger.info(f"Manual .photos command triggered in topic {topic_id}")
-
-        ack_msg = await client.send_message(
+        ack_msg = await safe_send(
             chat,
             "🔍 <b>Searching for photos in this topic...</b>",
-            parse_mode="html",
-            reply_to=topic_id
+            reply_to=topic_id,
+            parse_mode="html"
         )
 
         try:
@@ -675,10 +724,7 @@ def init_userbot():
             photo_messages = []
 
             if reply_msg and getattr(reply_msg, "grouped_id", None):
-                target_gid = reply_msg.grouped_id
-                async for m in client.iter_messages(chat, reply_to=topic_id, limit=40):
-                    if getattr(m, "grouped_id", None) == target_gid and is_message_image(m):
-                        photo_messages.append(m)
+                photo_messages = await collect_album_messages(chat, reply_msg)
             elif reply_msg and is_message_image(reply_msg):
                 photo_messages.append(reply_msg)
                 async for m in client.iter_messages(chat, reply_to=topic_id, limit=20):
@@ -686,45 +732,48 @@ def init_userbot():
                         photo_messages.append(m)
                     if len(photo_messages) >= 10:
                         break
+                photo_messages.reverse()
             else:
                 async for m in client.iter_messages(chat, reply_to=topic_id, limit=40):
                     if is_message_image(m):
                         photo_messages.append(m)
                     if len(photo_messages) >= 10:
                         break
+                photo_messages.reverse()
 
             if not photo_messages:
-                await ack_msg.edit(
-                    "⚠️ <b>No photos found:</b> Please use <code>.photos</code> in a topic that contains uploaded photos, or reply directly to a photo or album.",
-                    parse_mode="html"
+                await safe_edit(
+                    ack_msg,
+                    "⚠️ <b>No photos found:</b> Use <code>.photos</code> in a topic with photos, or reply directly to a photo or album."
                 )
                 return
 
-            await ack_msg.delete()
-            photo_messages.reverse()
+            await safe_delete(ack_msg)
             asyncio.create_task(process_topic_photos(chat, topic_id, topic_title, photo_messages))
 
         except Exception as e:
             logger.error(f"Error in manual_photos_trigger: {e}", exc_info=True)
-            await ack_msg.edit(f"❌ <b>Error:</b> <code>{e}</code>", parse_mode="html")
+            await safe_edit(ack_msg, f"❌ <b>Error:</b> <code>{html.escape(str(e))}</code>")
 
     # --------------------------------------------------------------------------
     # Event 4: Custom Instruction Command (.caption / /caption / .cap)
     # --------------------------------------------------------------------------
     @client.on(events.NewMessage(pattern=r"(?is)^[./](?:caption|cap)(?:\s+(.*))?$"))
     async def custom_caption_trigger(event):
+        if not await is_user_allowed_for_commands(event):
+            return
         raw_text = event.raw_text or ""
         match = re.match(r"(?is)^[./](?:caption|cap)(?:\s+(.*))?$", raw_text)
         instructions = (match.group(1) or "").strip() if match else ""
 
         if not instructions:
-            await client.send_message(
+            await safe_send(
                 await event.get_chat(),
                 "⚠️ <b>Usage:</b> Write your instructions after <code>.caption</code>\n"
-                "Example: <code>.caption Insta caption for ReadSpace on 1 Nov, 3-5 PM at Sanjay Van, collab with Forest Dept</code>\n"
+                "Example: <code>.caption Insta caption for ReadSpace on 1 Nov, 3-5 PM at Sanjay Van</code>\n"
                 "<i>(You can also reply to a video, photo, or album with this command.)</i>",
-                parse_mode="html",
-                reply_to=event.message.id
+                reply_to=event.message.id,
+                parse_mode="html"
             )
             return
 
@@ -732,17 +781,19 @@ def init_userbot():
         asyncio.create_task(process_custom_caption(event, instructions))
 
     # --------------------------------------------------------------------------
-    # Event 5: Manual Recipe Ingredients Command (.ing / /ing / .recipe / /recipe)
+    # Event 5: Manual Recipe Ingredients Command (.ing / /ing / .recipe)
     # --------------------------------------------------------------------------
     @client.on(events.NewMessage(pattern=r"(?is)^[./](?:ing|ingredients|recipe)(?:\s+(.*))?$"))
     async def manual_ingredients_trigger(event):
+        if not await is_user_allowed_for_commands(event):
+            return
         reply_msg = await event.get_reply_message()
         if not reply_msg:
-            await client.send_message(
+            await safe_send(
                 await event.get_chat(),
                 "⚠️ <b>Usage:</b> Reply to a video, photo, audio, or recipe message with <code>.ing</code> or <code>.recipe</code>.",
-                parse_mode="html",
-                reply_to=event.message.id
+                reply_to=event.message.id,
+                parse_mode="html"
             )
             return
 
@@ -753,14 +804,51 @@ def init_userbot():
         logger.info(f"Manual .ing/.recipe trigger received for message {reply_msg.id}")
         asyncio.create_task(process_manual_ingredients(event, reply_msg, extra_note=extra_note))
 
-    return client
+    # --------------------------------------------------------------------------
+    # Event 6: Status & Help Command (.ping / .help)
+    # --------------------------------------------------------------------------
+    @client.on(events.NewMessage(pattern=r"(?i)^[./](?:ping|help)(?:\s|$)"))
+    async def help_ping_trigger(event):
+        if not await is_user_allowed_for_commands(event):
+            return
+        cmd = (event.raw_text or "").strip().lower()
+        chat = await event.get_chat()
+        if cmd.startswith((".ping", "/ping")):
+            await safe_send(chat, "🟢 <b>Caption Userbot is online!</b>", reply_to=event.message.id, parse_mode="html")
+        else:
+            await safe_send(
+                chat,
+                "🤖 <b>Telegram Caption Userbot Commands</b>\n\n"
+                "• <code>.final</code> or <code>[Final]</code> topic — Generate 4 video captions\n"
+                "• <code>.photos</code> / <code>.album</code> — Generate 3 photo album captions\n"
+                "• <code>.caption &lt;instructions&gt;</code> — Custom caption (text or media reply)\n"
+                "• <code>.ing</code> / <code>.recipe</code> — Extract bilingual recipe ingredients\n"
+                "• <code>.ping</code> — Check bot status",
+                reply_to=event.message.id,
+                parse_mode="html"
+            )
+
+    return client, config
+
+
+async def main():
+    logger.info("Starting Telegram Caption Userbot...")
+    client, config = init_userbot()
+    await client.connect()
+
+    if config.session_string and not await client.is_user_authorized():
+        logger.error("TELEGRAM_SESSION_STRING is invalid or expired. Regenerate it locally and update Render.")
+        sys.exit(1)
+
+    if not await client.is_user_authorized():
+        await client.start()
+
+    logger.info("Userbot is ONLINE and listening 24/7 for [Final] topics, .photos, .caption, .ing & .help.")
+    await client.run_until_disconnected()
 
 
 if __name__ == "__main__":
-    print("\n" + "=" * 60)
-    print("🚀 Telegram Userbot (Render Free Web Service Ready)")
-    print("=" * 60)
-    userbot = init_userbot()
-    userbot.start()
-    print("\n🟢 Userbot is ONLINE and listening 24/7 for [Final] topics, .photos, .caption, .ing & recipes...")
-    userbot.run_until_disconnected()
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Userbot stopped cleanly.")
