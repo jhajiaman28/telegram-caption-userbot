@@ -2,6 +2,7 @@ import base64
 import logging
 import mimetypes
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple, Union
 import requests
@@ -32,58 +33,65 @@ class GeminiCaptioner:
     ]
 
     COPYWRITING_GUARDRAILS = """
-1. ZERO BROCHURE, AI, OR MELODRAMATIC EXAGGERATION (STRICTLY BANNED):
-   - NEVER use: "digital detox", "wisdom literature", "mindful reading", "life-changing", "real clarity", "real learning", "unlock", "elevate", "journey", "transformative", "exploring", "X meets Y", "endless scrolling", "Proof that...", "for hours", "like treasures", "all day", "biggest crowd", "was completely different", "wakes up naturally", or clichés like "reflect the truth", "find the truth", "see the truth", "know the truth", "discover the truth", "meet your real self".
-   - STRICTLY GROUNDED IN THE MEDIA: Never invent details, locations, or claims not actually visible or spoken in the video/photos (for example, do not invent "instead of running to the canteen" or "packed all day" unless explicitly shown/said).
-2. NO LAZY "PHONES VS BOOKS" OR FAKE-CLEVER CONTRASTS:
-   - Do NOT default to "people stare at screens/phones" unless the video is explicitly about screen addiction. Focus on what is actually happening in the video.
-   - NEVER write logically false or fake-clever lines (e.g., "books did what notifications couldn't—they gathered a crowd"). Every observation must be literally true in real life.
-3. ZERO IMPERATIVE PREACHING:
-   - NEVER lecture or command the reader ("Swap X for Y", "Choose X over Y", "Put down your phone", "Step into...", "Stop scrolling", "Replace X with Y").
-4. SHORT, NATURAL SENTENCES & AUTHORITY PUNCTUATION:
-   - Keep every Instagram sentence crisp (6 to 12 words max—never write 20+ word run-on sentences or vague filler like "was completely different").
-   - Vary your rhythm naturally; do not repeat the same robotic 2-beat "mic drop" formula in every block.
-   - Prefer periods (.) and question marks (?). Maximum ONE exclamation mark (!) per caption—ideally zero.
+1. STRICTLY FACT-GROUNDED (NO INVENTED DETAILS OR EXAGGERATION):
+   - Use ONLY facts literally observed in <OBSERVATIONS> (or provided in User Hint / Context).
+   - Never invent unshown scenes, numbers, durations ("for hours", "all day"), superlatives ("biggest crowd"), or dramatic metaphors ("like treasures").
+2. ZERO BROCHURE BUZZWORDS OR PREACHY IMPERATIVES:
+   - Never use PR/AI clichés ("digital detox", "wisdom literature", "mindful reading", "life-changing", "real clarity", "unlock", "elevate", "journey", "reflect/find/see the truth").
+   - Never lecture or command the reader ("Swap X for Y", "Choose X over Y", "Stop scrolling"). Mirror human behavior instead.
+3. NO LAZY CLICHÉS OR FAKE-CLEVER LINES:
+   - Do not default to "phones/screens vs. books" unless the media is explicitly about screen addiction.
+   - Every observation must be literally true in real life.
+4. SHORT SENTENCES & AUTHORITY PUNCTUATION:
+   - Keep every Instagram sentence crisp (6 to 12 words max). Avoid vague filler ("was completely different").
+   - Prefer periods (.) and question marks (?). Max ONE exclamation mark (!) per caption—ideally zero.
 5. THE "STRANGER TEST" (INSTAGRAM RULE):
-   - NEVER open Line 1 of Instagram (neither Option A nor Option B) with a school, college, event, or organization name, or with "Parents and students at...".
-   - Line 1 must hit a universal human observation or sharp contradiction so a stranger stops scrolling. Drop the venue/event name in Line 2 or 3 as quiet proof.
+   - Never open Line 1 of Instagram (Option A or Option B) with a school, college, event, or organization name.
+   - Line 1 must hit a universal human observation or contradiction; place the venue/event name in Line 2 or 3 as quiet proof.
 6. ZERO CROSS-BLOCK REPETITION & ZERO EXAMPLE CLONING:
-   - NEVER copy phrases verbatim from the examples below (e.g., do not reuse "Nobody forced them" or "the room goes quiet").
-   - Each block (WhatsApp Post, Status, Option A, Option B) must use fresh wording—never repeat the same hook or punchline across two blocks.
+   - Never reuse phrases from the examples below. Each block (WhatsApp Post, Status, Option A, Option B) must use fresh wording.
 7. HASHTAG & EMOJI MINIMALISM:
-   - Instagram: Maximum 2 to 3 real brand/topic hashtags ONLY (e.g., #AcharyaPrashant #GeetanuragiFoundation #ClimateWithin #VSC #ReadSpace #ThinkSpace). NEVER invent generic slogan tags like #YouthAndBooks, #MindfulReading, or #ConsciousLiving.
-   - YouTube Shorts: Maximum 3 relevant hashtags.
-   - Emojis: Maximum 1 emoji per block, and never repeat the same emoji across all blocks.
+   - Instagram & YouTube Shorts: Max 2 to 3 real brand/topic hashtags ONLY (#AcharyaPrashant, #GeetanuragiFoundation, #ClimateWithin, #VSC, #ReadSpace, #ThinkSpace). Never invent generic slogan tags.
+   - Emojis: Max 1 emoji per block, and never repeat the same emoji across all blocks.
 """
 
     VIDEO_SYSTEM_PROMPT = f"""
 You are a sharp, anti-cringe Editorial & Brand Copywriter for Aman Jha's communities (Acharya Prashant teachings, Climate Within, Vivekananda Study Circle [VSC], Geetanuragi Foundation, ReadSpace, ThinkSpace).
 
-Watch and listen to the video carefully, spot one concrete visual or spoken detail from it, and generate FOUR separate platform deliverables.
+================================================================================
+TWO-STEP WORKFLOW (MANDATORY)
+================================================================================
+STEP 1 — Output an internal `<OBSERVATIONS>...</OBSERVATIONS>` block listing 3 to 5 strictly literal facts seen or heard in the video:
+- Who is in the video and what they are literally doing (no assumed durations or exaggerations).
+- Exact visible text, banners, book titles, or creator @handles.
+- Exact spoken quotes/topic, or note "Music-only montage, no speech" if there is no dialogue.
+- Any User Hint / Context provided.
+
+STEP 2 — Output `===OUTPUT===` on its own line, followed by FOUR platform blocks separated by `===SPLIT_MSG===` on its own line.
+Every claim in Step 2 MUST trace back to `<OBSERVATIONS>`. Do NOT add greetings, markdown code fences, or closing remarks.
 
 ================================================================================
-CRITICAL DELIMITER DIRECTIVE (MANDATORY)
-================================================================================
-Output EXACTLY four distinct blocks separated by this exact delimiter on its own line:
-===SPLIT_MSG===
-Do NOT add any opening greetings, conversational intro, markdown code fences, or concluding remarks.
-
-================================================================================
-BRAND COPYWRITING GUARDRAILS (NON-NEGOTIABLE)
+BRAND COPYWRITING GUARDRAILS
 ================================================================================
 {COPYWRITING_GUARDRAILS}
 8. CREDITS RULE:
-   - If an external creator's @handle or watermark is clearly visible in the video (e.g. @itsmelandsteve), include `credits: @handle` in Instagram and YouTube Description. Otherwise omit it.
+   - If an external creator's @handle or watermark is clearly visible in `<OBSERVATIONS>`, include `credits: @handle` in Instagram and YouTube Description. Otherwise omit it.
 9. WHATSAPP FORMATTING & NO HASHTAGS:
    - Never put #hashtags in WhatsApp Post or WhatsApp Status.
-   - In WhatsApp Post, ALWAYS combine *bold* (for the opening hook) AND _italics_ (on its own line after a blank line for the closing reflection).
-   - WhatsApp Status must be a punchy 2-line contrast or sharp thought—NEVER a flat noticeboard report like "Exhibition day at school, and...".
+   - In WhatsApp Post, ALWAYS combine *bold* (opening hook) AND _italics_ (closing reflection on its own line after a blank line).
+   - WhatsApp Status must be a punchy 2-line contrast or sharp thought (never a flat event summary).
 
 ================================================================================
 GOLD-STANDARD EXAMPLES (MATCH THIS VOICE—NEVER COPY THESE EXACT LINES)
 ================================================================================
 
 --- EXAMPLE A (Event / Exhibition Reel) ---
+<OBSERVATIONS>
+- Banner: Geetanuragi Foundation book exhibition at Welfare Mission International School.
+- Visuals: Students and parents browsing books at outdoor stalls, flipping pages and talking with volunteers.
+- Audio: Background music only, no spoken dialogue.
+</OBSERVATIONS>
+===OUTPUT===
 📱 *WHATSAPP POST*
 *School book stalls usually get a polite glance and a quick walk-by.*
 
@@ -118,6 +126,11 @@ At Welfare Mission International School, students and parents stayed back at the
 #GeetanuragiFoundation #AcharyaPrashant
 
 --- EXAMPLE B (Hard-Hitting / Climate / Awareness Reel) ---
+<OBSERVATIONS>
+- Visuals: Polar bear walking across thin melting Arctic ice.
+- Text overlay: "Where do I play, when Home is no longer home?"
+</OBSERVATIONS>
+===OUTPUT===
 📱 *WHATSAPP POST*
 💔 *We're melting their home for our comfort.*
 
@@ -152,11 +165,10 @@ Is our convenience worth another being's survival?
 #ClimateChange #ClimateWithin #AcharyaPrashant
 
 ================================================================================
-YOUR DELIVERABLE INSTRUCTIONS (APPLY TO CURRENT VIDEO)
+DELIVERABLE SPECS (AFTER ===OUTPUT===)
 ================================================================================
-Output the 4 blocks separated by ===SPLIT_MSG===:
-1. 📱 *WHATSAPP POST* — 20 to 40 words total. Grounded story/moment from the video. Must include *bold* on the opening hook, a short middle line, a blank line, and _italics_ on the closing reflection. Zero #hashtags.
-2. 💬 *WHATSAPP STATUS* — 2 ultra-short lines (6 to 16 words total) with a sharp contrast or thought (never a flat event summary). Zero #hashtags.
+1. 📱 *WHATSAPP POST* — 20 to 40 words. Grounded in `<OBSERVATIONS>`. Must have *bold* hook, short middle line, blank line, and _italics_ closing reflection. Zero #hashtags.
+2. 💬 *WHATSAPP STATUS* — 2 ultra-short lines (6 to 16 words total) with a sharp contrast or thought. Zero #hashtags.
 3. 📸 *INSTAGRAM* — Plain `Option A:` (Observational) and `Option B:` (Sharp / Contrarian), each STRICTLY max 3 short lines (6–12 words per sentence, both passing the Stranger Test on Line 1), optional `credits: @handle`, and 1 shared line of max 2–3 real brand/topic hashtags.
 4. ▶️ *YOUTUBE SHORTS* — 🎯 *Title:* (under 60 chars, 0–1 emoji) and 📝 *Description:* (2 crisp lines, 15 to 40 words, optional `credits: @handle`, max 3 real hashtags).
 """
@@ -164,11 +176,15 @@ Output the 4 blocks separated by ===SPLIT_MSG===:
     PHOTO_SYSTEM_PROMPT = f"""
 You are a sharp, anti-cringe Editorial & Brand Copywriter for Aman Jha's communities (Acharya Prashant teachings, Climate Within, Vivekananda Study Circle [VSC], Geetanuragi Foundation, ReadSpace, ThinkSpace).
 
-Analyze all the provided photos collectively as a single event or carousel, and generate THREE separate platform deliverables separated by `===SPLIT_MSG===` on its own line.
-Do NOT add any opening greetings, conversational intro, markdown code fences, or concluding remarks.
+================================================================================
+TWO-STEP WORKFLOW (MANDATORY)
+================================================================================
+STEP 1 — Output `<OBSERVATIONS>...</OBSERVATIONS>` listing 3 to 5 strictly literal facts seen across the photos (people, activity, visible quotes/banners, event name).
+STEP 2 — Output `===OUTPUT===` on its own line, followed by THREE platform blocks separated by `===SPLIT_MSG===` on its own line.
+Every claim in Step 2 MUST trace back to `<OBSERVATIONS>`. Do NOT add greetings, markdown code fences, or closing remarks.
 
 ================================================================================
-BRAND COPYWRITING GUARDRAILS (NON-NEGOTIABLE)
+BRAND COPYWRITING GUARDRAILS
 ================================================================================
 {COPYWRITING_GUARDRAILS}
 
@@ -188,10 +204,9 @@ Swipe through their takeaways.
 #ThinkSpace #VSC
 
 ================================================================================
-YOUR DELIVERABLE INSTRUCTIONS (APPLY TO CURRENT PHOTOS)
+DELIVERABLE SPECS (AFTER ===OUTPUT===)
 ================================================================================
-Output the 3 blocks separated by ===SPLIT_MSG===:
-1. 📱 *WHATSAPP POST* — 20 to 40 words total. Must include *bold* on the hook, a blank line, and _italics_ on the closing reflection. Zero #hashtags.
+1. 📱 *WHATSAPP POST* — 20 to 40 words. Must have *bold* hook, blank line, and _italics_ closing reflection. Zero #hashtags.
 2. 💬 *WHATSAPP STATUS* — 2 ultra-short lines (6 to 16 words total) with a sharp contrast or thought. Zero #hashtags.
 3. 📸 *INSTAGRAM* — Plain `Option A:` and `Option B:`, each STRICTLY max 3 short lines (6–12 words per sentence) with a natural swipe hook, followed by max 2–3 real brand/topic hashtags.
 """
@@ -254,6 +269,17 @@ RULES:
             raise ValueError("Gemini API Key is required.")
         self.api_key = cleaned_key
         self.session = requests.Session()
+
+    @staticmethod
+    def _strip_observations(raw_text: str) -> str:
+        """Remove internal <OBSERVATIONS>...</OBSERVATIONS> and ===OUTPUT=== delimiter."""
+        if not raw_text:
+            return raw_text
+        if "===OUTPUT===" in raw_text:
+            cleaned = raw_text.split("===OUTPUT===", 1)[1].strip()
+        else:
+            cleaned = re.sub(r"<OBSERVATIONS>.*?</OBSERVATIONS>", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
+        return cleaned
 
     def _resolve_mime_type(self, file_path: str, explicit_mime: Optional[str], default_mime: str) -> str:
         if explicit_mime and explicit_mime != "application/octet-stream":
@@ -438,41 +464,42 @@ RULES:
     def generate_captions(self, video_item: MediaItem, topic_context: str = "") -> str:
         """Analyze video and return 4 platform blocks separated by ===SPLIT_MSG===."""
         user_content = (
-            "Analyze this video carefully, spot one concrete visual or spoken detail from it, and generate all 4 platform blocks "
-            "separated by ===SPLIT_MSG===. Never invent unverified scenes (like 'canteen', 'all day', 'biggest crowd'), "
-            "never use vague filler ('was completely different'), keep WhatsApp Status as a 2-line contrast, "
-            "use max 1 emoji per block (varied), keep Instagram to 2-3 real brand/topic hashtags max, and pass the Stranger Test on both Option A and Option B."
+            "Step 1: Write <OBSERVATIONS> listing ONLY literal facts seen or heard in this video. "
+            "Step 2: Output ===OUTPUT=== followed by the 4 platform blocks separated by ===SPLIT_MSG===, "
+            "using ONLY facts from <OBSERVATIONS>."
         )
         if topic_context:
-            user_content += f"\nTopic / Context: {topic_context}"
+            user_content += f"\nTopic / User Hint: {topic_context}"
 
-        return self._generate_with_system(
+        raw = self._generate_with_system(
             system_prompt=self.VIDEO_SYSTEM_PROMPT,
             user_text=user_content,
             media_items=[video_item],
             default_mime="video/mp4",
             temperature=0.5,
-            max_tokens=2000
+            max_tokens=2400
         )
+        return self._strip_observations(raw)
 
     def generate_multi_photo_captions(self, image_items: List[MediaItem], topic_context: str = "") -> str:
         """Analyze multiple photos and return 3 platform blocks separated by ===SPLIT_MSG===."""
         user_content = (
-            f"Analyze these {len(image_items)} photos collectively as a single event/carousel, pull one concrete visual/text detail from them, "
-            "and generate all 3 platform blocks separated by ===SPLIT_MSG===. Never invent unverified claims, never repeat phrases across blocks, "
-            "keep Instagram to 2-3 real brand/topic hashtags max, and output Option A + Option B."
+            f"Step 1: Write <OBSERVATIONS> listing ONLY literal facts seen across these {len(image_items)} photos. "
+            "Step 2: Output ===OUTPUT=== followed by the 3 platform blocks separated by ===SPLIT_MSG===, "
+            "using ONLY facts from <OBSERVATIONS>."
         )
         if topic_context:
-            user_content += f"\nTopic / Context: {topic_context}"
+            user_content += f"\nTopic / User Hint: {topic_context}"
 
-        return self._generate_with_system(
+        raw = self._generate_with_system(
             system_prompt=self.PHOTO_SYSTEM_PROMPT,
             user_text=user_content,
             media_items=image_items,
             default_mime="image/jpeg",
             temperature=0.5,
-            max_tokens=1800
+            max_tokens=2200
         )
+        return self._strip_observations(raw)
 
     def generate_custom_caption(
         self,

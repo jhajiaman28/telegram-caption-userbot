@@ -682,23 +682,28 @@ def init_userbot():
                 asyncio.create_task(process_topic_video(chat, topic_id, new_title))
 
     # --------------------------------------------------------------------------
-    # Event 2: Manual Command (.final / /final) for Single Video
+    # Event 2: Manual Command (.final / /final [optional 1-line hint])
     # --------------------------------------------------------------------------
-    @client.on(events.NewMessage(pattern=r"(?i)^[./]final(?:\s|$)"))
+    @client.on(events.NewMessage(pattern=r"(?is)^[./]final(?:\s+(.*))?$"))
     async def manual_trigger(event):
         if not await is_user_allowed_for_commands(event):
             return
+        raw_text = event.raw_text or ""
+        match = re.match(r"(?is)^[./]final(?:\s+(.*))?$", raw_text)
+        hint = (match.group(1) or "").strip() if match else ""
+
         chat = await event.get_chat()
         reply_msg = await event.get_reply_message()
         topic_id = extract_topic_id(event.message) or getattr(event.message, "reply_to_msg_id", None) or event.message.id
+        context_str = f"User Hint: {hint}" if hint else "Manual Trigger"
 
         if reply_msg and is_message_video(reply_msg):
-            logger.info(f"Manual .final trigger replying directly to video {reply_msg.id}")
-            asyncio.create_task(process_topic_video(chat, reply_msg.id, "Manual Trigger", target_video_msg=reply_msg))
+            logger.info(f"Manual .final trigger replying directly to video {reply_msg.id} (hint={bool(hint)})")
+            asyncio.create_task(process_topic_video(chat, reply_msg.id, context_str, target_video_msg=reply_msg))
             return
 
-        logger.info(f"Manual .final trigger received in topic {topic_id}")
-        asyncio.create_task(process_topic_video(chat, topic_id, "Manual Trigger"))
+        logger.info(f"Manual .final trigger received in topic {topic_id} (hint={bool(hint)})")
+        asyncio.create_task(process_topic_video(chat, topic_id, context_str))
 
     # --------------------------------------------------------------------------
     # Event 3: Manual Command (.photos / .photo / .album / .images)

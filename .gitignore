@@ -1,0 +1,14 @@
+# Telegram session files (NEVER commit these!)
+*.session
+*.session-journal
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Temp downloads & Python cache
+downloads/
+__pycache__/
+*.py[cod]
+*.log
