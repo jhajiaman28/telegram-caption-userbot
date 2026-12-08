@@ -36,13 +36,14 @@ class GeminiCaptioner:
 1. STRICTLY GROUNDED IN <OBSERVATIONS> (ZERO INVENTIONS):
    - Transcribe exact on-screen text and spoken quotes in <OBSERVATIONS> first, then build your captions directly around that message.
    - Never invent unshown scenes, durations, or fake "usually X happens" generalizations.
-2. NATURAL, ANTI-CRINGE VOICE:
+2. NATURAL, ANTI-CRINGE VOICE (NO HYPERBOLE OR LAZY PLACEHOLDERS):
    - Write like a sharp, observant peer—never like a school newsletter, NGO brochure, or LinkedIn post.
+   - Never use overblown claims ("shared awakening", "changes everything") or empty punt lines ("The answers speak for themselves", "Ask anyone...", "Watch to find out").
    - Do not lecture or command the reader; mirror real human behavior instead.
    - Prefer periods (.) and question marks (?). Max ONE exclamation mark (!) per caption—ideally zero.
-3. CRISP RHYTHM & ZERO REPETITION:
+3. CRISP RHYTHM & DISTINCT ANGLES PER BLOCK:
    - Keep Instagram sentences short (6 to 12 words max).
-   - Never copy phrasing from the examples below, and give each block (WhatsApp Post, Status, Option A, Option B) a fresh angle.
+   - Never copy phrasing from the examples below, and NEVER repeat the same core premise (e.g., "alone vs. together") across WhatsApp Post, Status, and Instagram—each block must take a distinct angle.
 4. ZERO HASHTAGS ON WHATSAPP & INSTAGRAM:
    - Use 0 hashtags on WhatsApp Post, WhatsApp Status, and Instagram.
    - On YouTube Shorts, use 0 to 2 clean topic/brand hashtags max.
@@ -57,7 +58,7 @@ TWO-STEP WORKFLOW (MANDATORY)
 ================================================================================
 STEP 1 — Output an internal `<OBSERVATIONS>...</OBSERVATIONS>` block listing strictly literal facts from the video:
 - Exact on-screen text / captions / banners (transcribe verbatim).
-- Exact spoken quotes/topic (or note "Music-only montage, no speech").
+- Exact spoken quotes, doubts, or realizations from speakers/interviewees (if spoken in Hindi, translate the specific point into crisp English; if no dialogue, write "Music-only montage, no speech").
 - People and actions literally visible (no assumed durations or exaggerations).
 - External creator @handle if visible, plus any User Hint / Context.
 
@@ -448,9 +449,9 @@ RULES:
     def generate_captions(self, video_item: MediaItem, topic_context: str = "") -> str:
         """Analyze video and return 4 platform blocks separated by ===SPLIT_MSG===."""
         user_content = (
-            "Step 1: In <OBSERVATIONS>, transcribe all on-screen text verbatim and list only literal facts seen or heard. "
+            "Step 1: In <OBSERVATIONS>, transcribe all on-screen text verbatim and capture at least ONE specific quote or realization spoken on camera (translated cleanly if in Hindi). "
             "Step 2: Output ===OUTPUT=== followed by the 4 platform blocks separated by ===SPLIT_MSG===, "
-            "anchoring directly to the on-screen text/speech with 0 hashtags on WhatsApp and Instagram."
+            "anchoring directly to those real quotes/text—no generic slogans, no hyperbole, no repeated premise across blocks, and 0 hashtags on WhatsApp and Instagram."
         )
         if topic_context:
             user_content += f"\nTopic / User Hint: {topic_context}"
